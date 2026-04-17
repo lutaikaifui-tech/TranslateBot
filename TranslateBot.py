@@ -39,9 +39,19 @@ except Exception:
 # --- Logging ---
 LOG_FORMAT = "%(asctime)s - %(name)s - %(levelname)s - %(message)s"
 logging.basicConfig(level=logging.INFO, format=LOG_FORMAT)
+_log_formatter = logging.Formatter(LOG_FORMAT)
 main_logger = logging.getLogger("translate_bot")
-main_logger.addHandler(RotatingFileHandler("bot.log", maxBytes=5 * 1024 * 1024, backupCount=2, encoding="utf-8"))
-main_logger.addHandler(RotatingFileHandler("errors.log", maxBytes=5 * 1024 * 1024, backupCount=2, encoding="utf-8"))
+main_logger.setLevel(logging.INFO)
+
+_bot_log_handler = RotatingFileHandler("bot.log", maxBytes=5 * 1024 * 1024, backupCount=2, encoding="utf-8")
+_bot_log_handler.setLevel(logging.INFO)
+_bot_log_handler.setFormatter(_log_formatter)
+main_logger.addHandler(_bot_log_handler)
+
+_err_log_handler = RotatingFileHandler("errors.log", maxBytes=5 * 1024 * 1024, backupCount=2, encoding="utf-8")
+_err_log_handler.setLevel(logging.ERROR)
+_err_log_handler.setFormatter(_log_formatter)
+main_logger.addHandler(_err_log_handler)
 
 
 def load_kv_config(path: str) -> dict:
@@ -123,12 +133,15 @@ MAX_PDF_SIZE_MB = 20
 MAX_PDF_SIZE_BYTES = MAX_PDF_SIZE_MB * 1024 * 1024
 MAX_DOC_SIZE_MB = 20
 MAX_DOC_SIZE_BYTES = MAX_DOC_SIZE_MB * 1024 * 1024
+MAX_PHOTO_SIZE_MB = 20
+MAX_PHOTO_SIZE_BYTES = MAX_PHOTO_SIZE_MB * 1024 * 1024
 USER_DATA_FILE = "user_translate_settings.json"
 DEFAULT_TARGET_LANG = "EN"
 BTN_TEXT_RU = "Перевод на RU"
 BTN_TEXT_EN = "Перевод на ENG"
 BTN_TEXT_OTHER = "Перевод на Другие"
 BTN_PDF = "Перевод PDF"
+BTN_PHOTO = "Перевод фото"
 BTN_WORD = "Перевод Word (RU/ENG/Другие)"
 BTN_WORD_COLUMN = "Перевод в соседнем столбце"
 BTN_WORD_END = "Перевод в конце документа"
@@ -339,6 +352,7 @@ def get_main_keyboard() -> ReplyKeyboardMarkup:
     keyboard.row(KeyboardButton(BTN_TEXT_RU), KeyboardButton(BTN_TEXT_EN))
     keyboard.row(KeyboardButton(BTN_TEXT_OTHER))
     keyboard.row(KeyboardButton(BTN_PDF), KeyboardButton(BTN_WORD))
+    keyboard.row(KeyboardButton(BTN_PHOTO))
     return keyboard
 
 
@@ -558,6 +572,78 @@ def send_gemini_request_with_retries(prompt: str, max_retries: int = 3, timeout:
                 raise
             time.sleep(min(10.0, 0.5 * (2**attempt)))
     return ""
+
+
+def send_gemini_vision_request_with_retries(
+    prompt: str,
+    image_bytes: bytes,
+    image_mime: str,
+    max_retries: int = 3,
+    timeout: int = 120,
+) -> str:
+    """
+    Calls Gemini with an image payload and a text prompt. Uses the same throttling,
+    key rotation, and error handling as the text-only call.
+    """
+    api_key = GEMINI_KEY_POOL.configure_next_for_new_request()
+    _configure_gemini(api_key)
+
+    image_part = {"mime_type": image_mime or "image/jpeg", "data": image_bytes}
+
+    for attempt in range(max_retries):
+        try:
+            throttle_gemini_call()
+            model = genai.GenerativeModel(
+                GEMINI_MODEL_NAME,
+                safety_settings=GLOBAL_SAFETY_SETTINGS,
+                generation_config=GLOBAL_GENERATION_CONFIG,
+                system_instruction=BASE_SYSTEM_PROMPT,
+            )
+            response = model.generate_content(
+                [prompt, image_part],
+                request_options=genai.types.RequestOptions(timeout=timeout),
+            )
+            return (response.text or "").strip()
+        except google_exceptions.ResourceExhausted as e:
+            delay = None
+            m = re.search(r"Please retry in\s+([0-9]+(?:\.[0-9]+)?)s", str(e))
+            if m:
+                try:
+                    delay = float(m.group(1))
+                except ValueError:
+                    delay = None
+            if delay is None:
+                delay = min(60.0, 2.0 * (2**attempt))
+            main_logger.warning(
+                f"Gemini vision quota/rate limit (attempt {attempt + 1}/{max_retries}). Sleeping {delay:.1f}s."
+            )
+            time.sleep(delay)
+            if attempt < max_retries - 1:
+                next_key = GEMINI_KEY_POOL.advance()
+                _configure_gemini(next_key)
+            if attempt == max_retries - 1:
+                raise
+        except (google_exceptions.ServiceUnavailable, google_exceptions.DeadlineExceeded):
+            if attempt == max_retries - 1:
+                raise
+            time.sleep(min(30.0, 1.0 * (2**attempt)))
+        except Exception:
+            if attempt == max_retries - 1:
+                raise
+            time.sleep(min(10.0, 0.5 * (2**attempt)))
+    return ""
+
+
+def translate_image(image_bytes: bytes, image_mime: str, target_lang: str) -> str:
+    prompt = (
+        f"На изображении может быть текст на любом языке.\n"
+        f"1. Извлеки ВЕСЬ видимый текст, сохраняя порядок чтения и переносы строк.\n"
+        f"2. Переведи извлечённый текст на язык: {target_lang}.\n"
+        "3. Верни ТОЛЬКО перевод, без исходного текста, без комментариев и без форматирования.\n"
+        "Если на изображении нет читаемого текста — верни ровно строку: [Текст не распознан]."
+    )
+    translated = send_gemini_vision_request_with_retries(prompt, image_bytes, image_mime)
+    return translated or "Не удалось получить перевод."
 
 
 def translate_text(text: str, target_lang: str) -> str:
@@ -1091,6 +1177,36 @@ def process_text_translation(message, text: str, target_lang: str):
         bot.reply_to(message, "Ошибка перевода. Попробуйте еще раз.", reply_markup=get_main_keyboard())
 
 
+def process_photo_translation(message, file_path: str, target_lang: str, image_mime: str):
+    try:
+        bot.send_chat_action(message.chat.id, "typing")
+        with open(file_path, "rb") as f:
+            image_bytes = f.read()
+        translated = translate_image(image_bytes, image_mime, target_lang)
+        send_translation_as_code(message, translated)
+    except google_exceptions.NotFound as e:
+        main_logger.error(f"Photo translation error (Gemini model): {e}", exc_info=True)
+        bot.reply_to(
+            message,
+            "Ошибка Gemini: указанная модель недоступна для вашего API-ключа.\n"
+            f"Сейчас используется: {GEMINI_MODEL_NAME}",
+            reply_markup=get_main_keyboard(),
+        )
+    except google_exceptions.ResourceExhausted as e:
+        main_logger.error(f"Photo translation error (Gemini quota): {e}", exc_info=True)
+        bot.reply_to(
+            message,
+            "Ошибка Gemini: превышен лимит бесплатного тарифа. "
+            "Подождите ~1 минуту и попробуйте снова.",
+            reply_markup=get_main_keyboard(),
+        )
+    except Exception as e:
+        main_logger.error(f"Photo translation error: {e}", exc_info=True)
+        bot.reply_to(message, "Ошибка обработки изображения.", reply_markup=get_main_keyboard())
+    finally:
+        _safe_unlink(file_path)
+
+
 def process_pdf_translation(message, file_path: str, target_lang: str):
     ready_txt = None
     send_ok = False
@@ -1236,10 +1352,95 @@ def handle_start(message):
         f"Текущий язык по умолчанию: {current}\n\n"
         "Кнопки:\n"
         "• Перевод на RU / ENG / Другие — перевод текста\n"
-        "• Перевод PDF — перевод PDF с OCR при необходимости\n"
-        "• Перевод Word — сначала режим (столбец / конец документа), затем язык и файл"
+        "• Перевод PDF — выбор языка, затем перевод PDF (с OCR при необходимости)\n"
+        "• Перевод Word — режим (столбец / конец документа), затем язык и файл\n"
+        "• Перевод фото — выбор языка, затем изображение (как фото или как файл)"
     )
     bot.reply_to(message, text, reply_markup=get_main_keyboard())
+
+
+def _photo_extension_for_mime(mime: str) -> str:
+    m = (mime or "").lower()
+    if m == "image/png":
+        return ".png"
+    if m == "image/webp":
+        return ".webp"
+    if m == "image/heic":
+        return ".heic"
+    if m == "image/heif":
+        return ".heif"
+    return ".jpg"
+
+
+def _start_photo_translation(message, user_id: int, file_id: str, file_size: int | None, image_mime: str):
+    state_data = get_user_state(user_id)
+    target_lang = state_data.get("target_lang", get_target_language(user_id))
+    if file_size and file_size > MAX_PHOTO_SIZE_BYTES:
+        bot.reply_to(
+            message,
+            f"Изображение слишком большое. Максимум {MAX_PHOTO_SIZE_MB} МБ.",
+            reply_markup=get_main_keyboard(),
+        )
+        return
+    try:
+        file_info = bot.get_file(file_id)
+        binary = bot.download_file(file_info.file_path)
+    except Exception as e:
+        main_logger.error(f"Photo download error: {e}", exc_info=True)
+        bot.reply_to(message, "Не удалось скачать изображение.", reply_markup=get_main_keyboard())
+        return
+
+    extension = _photo_extension_for_mime(image_mime)
+    temp_path = os.path.join(
+        DOWNLOAD_DIR,
+        f"tgphoto_{message.chat.id}_{message.message_id}_{uuid.uuid4().hex}{extension}",
+    )
+    try:
+        with open(temp_path, "wb") as temp:
+            temp.write(binary)
+    except Exception as e:
+        main_logger.error(f"Photo save error: {e}", exc_info=True)
+        bot.reply_to(message, "Не удалось сохранить изображение.", reply_markup=get_main_keyboard())
+        return
+
+    clear_user_state(user_id)
+    threading.Thread(
+        target=process_photo_translation,
+        args=(message, temp_path, target_lang, image_mime or "image/jpeg"),
+        daemon=True,
+    ).start()
+    bot.reply_to(message, "Изображение получено, начинаю перевод...", reply_markup=get_main_keyboard())
+
+
+@bot.message_handler(content_types=["photo"])
+def handle_photo(message):
+    user_id = message.from_user.id
+    if not is_user_allowed(user_id):
+        bot.reply_to(message, "Вы не авторизованы.", reply_markup=get_main_keyboard())
+        return
+
+    state_data = get_user_state(user_id)
+    if state_data.get("state") != "awaiting_photo":
+        bot.reply_to(
+            message,
+            "Сначала выберите режим кнопкой «Перевод фото» и язык перевода.",
+            reply_markup=get_main_keyboard(),
+        )
+        return
+
+    # Telegram присылает набор превью; берём самое большое.
+    photos = message.photo or []
+    if not photos:
+        bot.reply_to(message, "Не удалось получить изображение.", reply_markup=get_main_keyboard())
+        return
+    largest = max(photos, key=lambda p: (p.width or 0) * (p.height or 0))
+    _start_photo_translation(
+        message,
+        user_id,
+        file_id=largest.file_id,
+        file_size=getattr(largest, "file_size", None),
+        image_mime="image/jpeg",
+    )
 
 
 @bot.message_handler(content_types=["document"])
@@ -1250,10 +1451,10 @@ def handle_document(message):
         return
     state_data = get_user_state(user_id)
     state_name = state_data.get("state")
-    if state_name not in ("awaiting_pdf_document", "awaiting_word_document"):
+    if state_name not in ("awaiting_pdf_document", "awaiting_word_document", "awaiting_photo"):
         bot.reply_to(
             message,
-            "Сначала выберите режим кнопкой: Перевод PDF или Перевод Word (RU/ENG/Другие).",
+            "Сначала выберите режим кнопкой: Перевод PDF / Перевод Word / Перевод фото.",
             reply_markup=get_main_keyboard(),
         )
         return
@@ -1261,6 +1462,25 @@ def handle_document(message):
     filename = (message.document.file_name or "").strip()
     extension = os.path.splitext(filename)[1].lower()
     mime_type = message.document.mime_type
+
+    if state_name == "awaiting_photo":
+        mime_l = (mime_type or "").lower()
+        allowed_image_exts = (".jpg", ".jpeg", ".png", ".webp", ".heic", ".heif")
+        if not mime_l.startswith("image/") and extension not in allowed_image_exts:
+            bot.reply_to(
+                message,
+                "В режиме «Перевод фото» отправьте изображение (JPG, PNG, WEBP, HEIC).",
+                reply_markup=get_main_keyboard(),
+            )
+            return
+        _start_photo_translation(
+            message,
+            user_id,
+            file_id=message.document.file_id,
+            file_size=message.document.file_size,
+            image_mime=mime_l or "image/jpeg",
+        )
+        return
 
     if extension not in (".pdf", ".doc", ".docx"):
         bot.reply_to(message, "Разрешены только файлы PDF, DOC или DOCX.", reply_markup=get_main_keyboard())
@@ -1380,11 +1600,19 @@ def handle_text(message):
         )
         return
     if text == BTN_PDF:
-        set_user_state(user_id, "awaiting_pdf_document", target_lang=get_target_language(user_id))
+        set_user_state(user_id, "awaiting_pdf_lang_choice")
         bot.reply_to(
             message,
-            "Отправьте PDF-файл. Будет выполнен полный перевод документа.",
-            reply_markup=get_cancel_keyboard(),
+            "Выберите целевой язык перевода для PDF.",
+            reply_markup=get_lang_keyboard(),
+        )
+        return
+    if text == BTN_PHOTO:
+        set_user_state(user_id, "awaiting_photo_lang_choice")
+        bot.reply_to(
+            message,
+            "Выберите целевой язык перевода для фото.",
+            reply_markup=get_lang_keyboard(),
         )
         return
     if text == BTN_WORD:
@@ -1393,6 +1621,70 @@ def handle_text(message):
             message,
             "Как разместить перевод в Word?",
             reply_markup=get_word_mode_keyboard(),
+        )
+        return
+
+    if state == "awaiting_pdf_lang_choice":
+        if text == BTN_RU:
+            target = "RU"
+        elif text == BTN_ENG:
+            target = "EN"
+        elif text == BTN_OTHER:
+            set_user_state(user_id, "awaiting_pdf_custom_lang")
+            bot.reply_to(message, "Введите язык для PDF-перевода.", reply_markup=get_cancel_keyboard())
+            return
+        else:
+            bot.reply_to(message, "Выберите RU / ENG / Другие.", reply_markup=get_lang_keyboard())
+            return
+        set_target_language(user_id, target)
+        set_user_state(user_id, "awaiting_pdf_document", target_lang=target)
+        bot.reply_to(
+            message,
+            f"Язык установлен: {target}. Отправьте PDF-файл.",
+            reply_markup=get_cancel_keyboard(),
+        )
+        return
+
+    if state == "awaiting_pdf_custom_lang":
+        lang = normalize_target_lang(text[:40])
+        set_target_language(user_id, lang)
+        set_user_state(user_id, "awaiting_pdf_document", target_lang=lang)
+        bot.reply_to(
+            message,
+            f"Язык установлен: {lang}. Отправьте PDF-файл.",
+            reply_markup=get_cancel_keyboard(),
+        )
+        return
+
+    if state == "awaiting_photo_lang_choice":
+        if text == BTN_RU:
+            target = "RU"
+        elif text == BTN_ENG:
+            target = "EN"
+        elif text == BTN_OTHER:
+            set_user_state(user_id, "awaiting_photo_custom_lang")
+            bot.reply_to(message, "Введите язык для перевода фото.", reply_markup=get_cancel_keyboard())
+            return
+        else:
+            bot.reply_to(message, "Выберите RU / ENG / Другие.", reply_markup=get_lang_keyboard())
+            return
+        set_target_language(user_id, target)
+        set_user_state(user_id, "awaiting_photo", target_lang=target)
+        bot.reply_to(
+            message,
+            f"Язык установлен: {target}. Отправьте изображение (как фото или как файл).",
+            reply_markup=get_cancel_keyboard(),
+        )
+        return
+
+    if state == "awaiting_photo_custom_lang":
+        lang = normalize_target_lang(text[:40])
+        set_target_language(user_id, lang)
+        set_user_state(user_id, "awaiting_photo", target_lang=lang)
+        bot.reply_to(
+            message,
+            f"Язык установлен: {lang}. Отправьте изображение (как фото или как файл).",
+            reply_markup=get_cancel_keyboard(),
         )
         return
 
